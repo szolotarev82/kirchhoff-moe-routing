@@ -51,7 +51,7 @@ $$
 Embedding dimensionless expert multipliers $\lambda_e > 0$ inside the quadratic ($k = 2$) multiplicative Beckmann co-energy functional:
 
 $$
-\min_{P \ge 0} \; D_{\mathrm{reg}}(P; \lambda) = \sum_{t=1}^{T} \sum_{e=1}^{E} \int_{0}^{P_{te}} (\lambda_e x)\, c_{te} \, dx \quad \text{s.t.} \quad \sum_{e=1}^{E} P_{te} = 1 \;\; \forall t
+\min_{P \ge 0} \; D_{\mathrm{reg}}(P; \lambda) = \sum_{t=1}^{T} \sum_{e=1}^{E} \int_{0}^{P_{te}} (\lambda_e x) c_{te} dx \quad \text{s.t.} \quad \sum_{e=1}^{E} P_{te} = 1 \quad \forall t
 $$
 
 yields exact KKT optimality conditions $\lambda_e c_{te} P_{te} = U_t$, where $U_t$ is the nodal potential of token $t$.
