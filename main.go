@@ -1,9 +1,16 @@
 package main
 
 import (
+	"compress/gzip"
+	"encoding/binary"
+	"flag"
 	"fmt"
+	"io"
 	"math"
 	"math/rand"
+	"net/http"
+	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -256,8 +263,6 @@ func (m *MoELayer) ForwardAndBackward(X, Y [][]float64, train bool) (float64, []
 		}
 	}
 
-	// Hardware expert buffer capacity limit (Capacity Factor = 1.25, Switch Transformer standard).
-	// Excess assignments beyond 1.25x are dropped (Token Dropping).
 	capacity := 1.25 * (float64(T) * float64(m.TopK) / float64(E))
 	usedCap := make([]float64, E)
 	totalAssignments := float64(T * m.TopK)
@@ -423,6 +428,246 @@ func (m *MoELayer) ForwardAndBackward(X, Y [][]float64, train bool) (float64, []
 
 	return mseLoss, P, dropPct
 }
+
+func StepBatchCE(m *MoELayer, X [][]float64, labels []int, lr float64, train bool) (float64, float64, [][]float64, float64) {
+	T := len(X)
+	E := m.NumExperts
+	numClasses := m.DOut
+
+	logits := make([][]float64, T)
+	for t := 0; t < T; t++ {
+		logits[t] = make([]float64, E)
+		for e := 0; e < E; e++ {
+			dot := 0.0
+			for i := 0; i < m.DIn; i++ {
+				dot += X[t][i] * m.WGate[e][i]
+			}
+			logits[t][e] = dot
+		}
+	}
+
+	P, costs := m.ComputeRouting(logits)
+
+	mask := make([][]bool, T)
+	weights := make([][]float64, T)
+	for t := 0; t < T; t++ {
+		mask[t] = make([]bool, E)
+		weights[t] = make([]float64, E)
+		for k := 0; k < m.TopK; k++ {
+			bestE := -1
+			bestVal := -1.0
+			for e := 0; e < E; e++ {
+				if !mask[t][e] && P[t][e] > bestVal {
+					bestVal = P[t][e]
+					bestE = e
+				}
+			}
+			if bestE != -1 {
+				mask[t][bestE] = true
+			}
+		}
+		sumTop := 0.0
+		for e := 0; e < E; e++ {
+			if mask[t][e] {
+				sumTop += P[t][e]
+			}
+		}
+		for e := 0; e < E; e++ {
+			if mask[t][e] {
+				weights[t][e] = P[t][e] / math.Max(sumTop, 1e-15)
+			}
+		}
+	}
+
+	capacity := 1.25 * (float64(T) * float64(m.TopK) / float64(E))
+	usedCap := make([]float64, E)
+	dropped := 0.0
+	for t := 0; t < T; t++ {
+		for e := 0; e < E; e++ {
+			if mask[t][e] {
+				if usedCap[e]+1.0 > capacity {
+					weights[t][e] = 0.0
+					mask[t][e] = false
+					dropped += 1.0
+				} else {
+					usedCap[e] += 1.0
+				}
+			}
+		}
+	}
+	dropPct := 100.0 * dropped / float64(T*m.TopK)
+
+	hidden := make([][][]float64, T)
+	expOut := make([][][]float64, T)
+	probs := make([][]float64, T)
+	ceLoss := 0.0
+	correct := 0
+
+	for t := 0; t < T; t++ {
+		hidden[t] = make([][]float64, E)
+		expOut[t] = make([][]float64, E)
+		classLogits := make([]float64, numClasses)
+
+		for e := 0; e < E; e++ {
+			if !mask[t][e] {
+				continue
+			}
+			hidden[t][e] = make([]float64, m.DHidden)
+			expOut[t][e] = make([]float64, numClasses)
+			for h := 0; h < m.DHidden; h++ {
+				s := m.B1[e][h]
+				for i := 0; i < m.DIn; i++ {
+					s += m.W1[e][h][i] * X[t][i]
+				}
+				hidden[t][e][h] = math.Tanh(s)
+			}
+			for o := 0; o < numClasses; o++ {
+				s := m.B2[e][o]
+				for h := 0; h < m.DHidden; h++ {
+					s += m.W2[e][o][h] * hidden[t][e][h]
+				}
+				expOut[t][e][o] = s
+				classLogits[o] += weights[t][e] * s
+			}
+		}
+
+		maxCL := classLogits[0]
+		bestClass := 0
+		for o := 1; o < numClasses; o++ {
+			if classLogits[o] > maxCL {
+				maxCL = classLogits[o]
+				bestClass = o
+			}
+		}
+		if bestClass == labels[t] {
+			correct++
+		}
+		probs[t] = make([]float64, numClasses)
+		sumExp := 0.0
+		for o := 0; o < numClasses; o++ {
+			probs[t][o] = math.Exp(classLogits[o] - maxCL)
+			sumExp += probs[t][o]
+		}
+		for o := 0; o < numClasses; o++ {
+			probs[t][o] /= sumExp
+		}
+		ceLoss -= math.Log(math.Max(probs[t][labels[t]], 1e-15))
+	}
+
+	ceLoss /= float64(T)
+	acc := 100.0 * float64(correct) / float64(T)
+
+	if !train {
+		return ceLoss, acc, P, dropPct
+	}
+
+	for e := 0; e < E; e++ {
+		for i := 0; i < m.DIn; i++ {
+			m.GradWGate[e][i] = 0.0
+		}
+		for h := 0; h < m.DHidden; h++ {
+			m.GradB1[e][h] = 0.0
+			for i := 0; i < m.DIn; i++ {
+				m.GradW1[e][h][i] = 0.0
+			}
+		}
+		for o := 0; o < numClasses; o++ {
+			m.GradB2[e][o] = 0.0
+			for h := 0; h < m.DHidden; h++ {
+				m.GradW2[e][o][h] = 0.0
+			}
+		}
+	}
+
+	expertAvgP := make([]float64, E)
+	if m.Mode == ModeSoftmaxAux {
+		for t := 0; t < T; t++ {
+			for e := 0; e < E; e++ {
+				expertAvgP[e] += P[t][e] / float64(T)
+			}
+		}
+	}
+
+	invT := 1.0 / float64(T)
+	for t := 0; t < T; t++ {
+		dLogitsOut := make([]float64, numClasses)
+		for o := 0; o < numClasses; o++ {
+			target := 0.0
+			if o == labels[t] {
+				target = 1.0
+			}
+			dLogitsOut[o] = (probs[t][o] - target) * invT
+		}
+
+		dWeights := make([]float64, E)
+		for e := 0; e < E; e++ {
+			if !mask[t][e] {
+				continue
+			}
+			for o := 0; o < numClasses; o++ {
+				dWeights[e] += dLogitsOut[o] * expOut[t][e][o]
+			}
+
+			w := weights[t][e]
+			dHidden := make([]float64, m.DHidden)
+			for o := 0; o < numClasses; o++ {
+				dOutVal := dLogitsOut[o] * w
+				m.GradB2[e][o] += dOutVal
+				for h := 0; h < m.DHidden; h++ {
+					m.GradW2[e][o][h] += dOutVal * hidden[t][e][h]
+					dHidden[h] += dOutVal * m.W2[e][o][h]
+				}
+			}
+			for h := 0; h < m.DHidden; h++ {
+				ht := hidden[t][e][h]
+				dPre := dHidden[h] * (1.0 - ht*ht)
+				m.GradB1[e][h] += dPre
+				for i := 0; i < m.DIn; i++ {
+					m.GradW1[e][h][i] += dPre * X[t][i]
+				}
+			}
+		}
+
+		sumTop := 0.0
+		dotWDW := 0.0
+		for e := 0; e < E; e++ {
+			if mask[t][e] {
+				sumTop += P[t][e]
+				dotWDW += weights[t][e] * dWeights[e]
+			}
+		}
+		dP := make([]float64, E)
+		for e := 0; e < E; e++ {
+			if mask[t][e] {
+				dP[e] = (dWeights[e] - dotWDW) / math.Max(sumTop, 1e-15)
+			}
+			if m.Mode == ModeSoftmaxAux {
+				dP[e] += 0.05 * float64(E) * expertAvgP[e] * invT
+			}
+		}
+
+		dotPDP := 0.0
+		for e := 0; e < E; e++ {
+			dotPDP += P[t][e] * dP[e]
+		}
+		for e := 0; e < E; e++ {
+			var dLogit float64
+			if m.Mode == ModeKirchhoff {
+				dLogG := P[t][e] * (dP[e] - dotPDP)
+				dCost := -dLogG / costs[t][e]
+				dLogit = dCost * (-sigmoid(-logits[t][e]))
+			} else {
+				dLogit = P[t][e] * (dP[e] - dotPDP)
+			}
+			for i := 0; i < m.DIn; i++ {
+				m.GradWGate[e][i] += dLogit * X[t][i]
+			}
+		}
+	}
+
+	m.StepSGD(lr)
+	return ceLoss, acc, P, dropPct
+}
 func (m *MoELayer) StepSGD(lr float64) {
 	for e := 0; e < m.NumExperts; e++ {
 		for i := 0; i < m.DIn; i++ {
@@ -495,7 +740,6 @@ func computeLoadMetrics(P [][]float64) (float64, float64, float64, int) {
 	return minLoad, maxLoad, cv, aliveCount
 }
 
-// generateMultiRegimeData creates a skewed 8-regime non-linear synthetic dataset.
 func generateMultiRegimeData(nSamples, dIn, dOut int, rng *rand.Rand) ([][]float64, [][]float64) {
 	X := make([][]float64, nSamples)
 	Y := make([][]float64, nSamples)
@@ -528,10 +772,179 @@ func generateMultiRegimeData(nSamples, dIn, dOut int, rng *rand.Rand) ([][]float
 	return X, Y
 }
 
+const fmnistBaseURL = "http://fashion-mnist.s3-website.eu-central-1.amazonaws.com/"
+
+func ensureFile(dir, filename string) (string, error) {
+	path := filepath.Join(dir, filename)
+	if _, err := os.Stat(path); err == nil {
+		return path, nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	fmt.Printf("Downloading %s...\n", filename)
+	resp, err := http.Get(fmnistBaseURL + filename)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("HTTP %d downloading %s", resp.StatusCode, filename)
+	}
+	out, err := os.Create(path)
+	if err != nil {
+		return "", err
+	}
+	defer out.Close()
+	_, err = io.Copy(out, resp.Body)
+	return path, err
+}
+
+func loadFashionMNIST(dir, imgFile, lblFile string, maxSamples int) ([][]float64, []int, error) {
+	imgPath, err := ensureFile(dir, imgFile)
+	if err != nil {
+		return nil, nil, err
+	}
+	lblPath, err := ensureFile(dir, lblFile)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	fImg, err := os.Open(imgPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer fImg.Close()
+	gzImg, err := gzip.NewReader(fImg)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer gzImg.Close()
+
+	var magicImg, numImg, rows, cols int32
+	_ = binary.Read(gzImg, binary.BigEndian, &magicImg)
+	_ = binary.Read(gzImg, binary.BigEndian, &numImg)
+	_ = binary.Read(gzImg, binary.BigEndian, &rows)
+	_ = binary.Read(gzImg, binary.BigEndian, &cols)
+
+	fLbl, err := os.Open(lblPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer fLbl.Close()
+	gzLbl, err := gzip.NewReader(fLbl)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer gzLbl.Close()
+
+	var magicLbl, numLbl int32
+	_ = binary.Read(gzLbl, binary.BigEndian, &magicLbl)
+	_ = binary.Read(gzLbl, binary.BigEndian, &numLbl)
+
+	n := int(numImg)
+	if maxSamples > 0 && maxSamples < n {
+		n = maxSamples
+	}
+
+	X := make([][]float64, n)
+	Y := make([]int, n)
+	raw := make([]byte, int(rows*cols))
+	lblBuf := make([]byte, 1)
+
+	for s := 0; s < n; s++ {
+		_, _ = io.ReadFull(gzImg, raw)
+		_, _ = io.ReadFull(gzLbl, lblBuf)
+		Y[s] = int(lblBuf[0])
+
+		// 2x2 average pooling: 28x28 -> 14x14 = 196 features, normalized to [-1, 1]
+		feat := make([]float64, 196)
+		idx := 0
+		for r := 0; r < 28; r += 2 {
+			for c := 0; c < 28; c += 2 {
+				sum := float64(raw[r*28+c]) + float64(raw[r*28+c+1]) +
+					float64(raw[(r+1)*28+c]) + float64(raw[(r+1)*28+c+1])
+				feat[idx] = (sum/(4.0*255.0))*2.0 - 1.0
+				idx++
+			}
+		}
+		X[s] = feat
+	}
+	return X, Y, nil
+}
+func runFashionMNIST() {
+	fmt.Println("\n[EXPERIMENT 5] Real-World Fashion-MNIST Vision-MoE Benchmark (16 Experts, Top-2, CF = 1.25)")
+	fmt.Println("---------------------------------------------------------------------------------------------------")
+
+	XTrain, YTrain, err := loadFashionMNIST("data", "train-images-idx3-ubyte.gz", "train-labels-idx1-ubyte.gz", 12000)
+	if err != nil {
+		fmt.Printf("Failed to load Fashion-MNIST train set: %v\n", err)
+		return
+	}
+	XTest, YTest, err := loadFashionMNIST("data", "t10k-images-idx3-ubyte.gz", "t10k-labels-idx1-ubyte.gz", 2000)
+	if err != nil {
+		fmt.Printf("Failed to load Fashion-MNIST test set: %v\n", err)
+		return
+	}
+
+	fmt.Printf("Loaded Fashion-MNIST (14x14 pooled): %d train images, %d test images, 10 classes.\n", len(XTrain), len(XTest))
+	fmt.Println("---------------------------------------------------------------------------------------------------")
+	fmt.Printf("%-28s | %-10s | %-10s | %-10s | %-11s | %-12s\n",
+		"Vision-MoE Architecture", "Test Acc %", "Test Loss", "Dropped %", "Active Exp.", "Final MaxLoad")
+	fmt.Println("---------------------------------------------------------------------------------------------------")
+
+	configs := []struct {
+		name string
+		mode RouterMode
+		iter int
+		lr   float64
+	}{
+		{"Standard Softmax MoE", ModeSoftmax, 1, 0.12},
+		{"Softmax + Aux-Loss (Switch)", ModeSoftmaxAux, 1, 0.12},
+		{"Sinkhorn-MoE (eps=0.08)", ModeSinkhorn, 8, 0.12},
+		{"Kirchhoff-MoE (Ours, 8 it)", ModeKirchhoff, 8, 0.12},
+	}
+
+	batchSize := 256
+	epochs := 6
+
+	for _, cfg := range configs {
+		rng := rand.New(rand.NewSource(2026))
+		model := NewMoELayer(196, 32, 10, 16, 2, cfg.iter, cfg.mode, rng)
+		for i := 0; i < 196; i++ {
+			model.WGate[0][i] += 0.15
+		}
+
+		for ep := 0; ep < epochs; ep++ {
+			perm := rng.Perm(len(XTrain))
+			for start := 0; start+batchSize <= len(XTrain); start += batchSize {
+				bx := make([][]float64, batchSize)
+				by := make([]int, batchSize)
+				for b := 0; b < batchSize; b++ {
+					idx := perm[start+b]
+					bx[b] = XTrain[idx]
+					by[b] = YTrain[idx]
+				}
+				StepBatchCE(model, bx, by, cfg.lr, true)
+			}
+		}
+
+		testLoss, testAcc, pTest, dropPct := StepBatchCE(model, XTest, YTest, 0.0, false)
+		_, maxL, _, alive := computeLoadMetrics(pTest)
+
+		fmt.Printf("%-28s | %9.2f%% | %10.4f | %9.1f%% | %8d/16 | %11.2fx\n",
+			cfg.name, testAcc, testLoss, dropPct, alive, maxL)
+	}
+	fmt.Println("===================================================================================================")
+}
+
 func main() {
-	fmt.Println("==========================================================================================")
+	fastOnly := flag.Bool("fast", false, "Run only Experiments 1-4 (skip Fashion-MNIST download/training)")
+	flag.Parse()
+
+	fmt.Println("===================================================================================================")
 	fmt.Println("  MULTIPLICATIVE KIRCHHOFF-BECKMANN MoE ROUTING BENCHMARK (PURE GO, ZERO-DEPENDENCY)")
-	fmt.Println("==========================================================================================")
+	fmt.Println("===================================================================================================")
 
 	// Experiment 1: Load balancing under artificial gate collapse
 	rng1 := rand.New(rand.NewSource(42))
@@ -559,10 +972,10 @@ func main() {
 	}
 
 	fmt.Println("\n[EXPERIMENT 1] Load Balancing Under Gate Collapse (T=2048, E=16, Ideal Load = 1.00x, CV = 0.00)")
-	fmt.Println("------------------------------------------------------------------------------------------")
+	fmt.Println("---------------------------------------------------------------------------------------------------")
 	fmt.Printf("%-30s | %-10s | %-10s | %-10s | %-12s | %-10s\n",
 		"Routing Mechanism", "Max Load", "Min Load", "Load CV", "Alive Exp.", "Time")
-	fmt.Println("------------------------------------------------------------------------------------------")
+	fmt.Println("---------------------------------------------------------------------------------------------------")
 
 	modes1 := []struct {
 		name string
@@ -590,9 +1003,9 @@ func main() {
 
 	// Experiment 2: Batch-size scale invariance across T = 16 .. 4096
 	fmt.Println("\n[EXPERIMENT 2] Batch-Size Scale Invariance (T = 16 .. 4096, Zero Hyperparameter Tuning)")
-	fmt.Println("------------------------------------------------------------------------------------------")
+	fmt.Println("---------------------------------------------------------------------------------------------------")
 	fmt.Printf("%-12s | %-28s | %-28s\n", "Batch Size T", "Kirchhoff Max/Min Load (CV)", "Sinkhorn Max/Min Load (CV)")
-	fmt.Println("------------------------------------------------------------------------------------------")
+	fmt.Println("---------------------------------------------------------------------------------------------------")
 	for _, batchT := range []int{16, 128, 1024, 4096} {
 		rngB := rand.New(rand.NewSource(100 + int64(batchT)))
 		logB := make([][]float64, batchT)
@@ -616,7 +1029,6 @@ func main() {
 		fmt.Printf("%-12d | %5.2fx / %6.4fx (CV=%.3f) | %5.2fx / %6.4fx (CV=%.3f)\n",
 			batchT, maxK, minK, cvK, maxS, minS, cvS)
 	}
-
 	// Experiment 3: End-to-end MoE neural network training (500 steps, Capacity Factor = 1.25)
 	fmt.Println("\n[EXPERIMENT 3] End-to-End MoE Training (500 steps, Capacity Factor = 1.25, 16 Experts, Top-2)")
 	fmt.Println("---------------------------------------------------------------------------------------------------")
@@ -667,8 +1079,6 @@ func main() {
 		"Routing Mechanism", "Max Load", "Load CV", "Cross-Node Traffic", "Avg Comm Cost")
 	fmt.Println("---------------------------------------------------------------------------------------------------")
 
-	// 4 server nodes, 4 experts per node (16 experts total).
-	// Intra-node NVLink latency = 0.05, Cross-node InfiniBand latency = 0.85.
 	topoMatrix := make([][]float64, T1)
 	for t := 0; t < T1; t++ {
 		tokenNode := t % 4
@@ -676,23 +1086,20 @@ func main() {
 		for e := 0; e < E1; e++ {
 			expertNode := e / 4
 			if tokenNode == expertNode {
-				topoMatrix[t][e] = 0.05 // Fast intra-node NVLink
+				topoMatrix[t][e] = 0.05
 			} else {
-				topoMatrix[t][e] = 0.85 // Slow cross-node InfiniBand
+				topoMatrix[t][e] = 0.85
 			}
 		}
 	}
 
-	// 1. Topology-blind Softmax
 	baseRouter.Mode = ModeSoftmax
 	pSoftTopo, _ := baseRouter.ComputeRouting(logits1)
 
-	// 2. Topology-blind Sinkhorn
 	baseRouter.Mode = ModeSinkhorn
 	baseRouter.NIters = 10
 	pSinkTopo, _ := baseRouter.ComputeRouting(logits1)
 
-	// 3. Topology-Aware Kirchhoff (incorporates physical link latency directly into c_te)
 	pKirchTopo := make([][]float64, T1)
 	costsTopo := make([][]float64, T1)
 	for t := 0; t < T1; t++ {
@@ -754,4 +1161,8 @@ func main() {
 			res.name, maxL, cv, 100.0*crossNode/float64(T1), commCost/float64(T1))
 	}
 	fmt.Println("===================================================================================================")
+
+	if !*fastOnly {
+		runFashionMNIST()
+	}
 }

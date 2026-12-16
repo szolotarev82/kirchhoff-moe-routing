@@ -134,18 +134,34 @@ $$
 
 **Takeaway:** Incorporating physical interconnect latency directly into the branch resistance cuts expensive cross-node InfiniBand traffic from **75.3% / 75.8%** down to **56.2%** and reduces average communication cost by **23.5%** (`0.4994` vs. `0.6527`), while simultaneously enforcing strict **1.00x** GPU load balance (`CV = 0.0000`).
 
+### Experiment 5: Real-World Fashion-MNIST Vision-MoE Benchmark (16 Experts, Top-2, CF = 1.25)
+
+| Vision-MoE Architecture | Test Acc % | Test Loss | Dropped % | Active Experts | Final Max Load |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Standard Softmax MoE** | 47.80% | 1.3985 | 45.4% | 7/16 | 3.59x |
+| **Softmax + Aux-Loss (Switch)** | 60.65% | 1.1209 | 24.7% | 16/16 | 1.93x |
+| **Sinkhorn-MoE (eps = 0.08)** | 69.80% | 0.9026 | 10.2% | 14/16 | 2.47x |
+| **Kirchhoff-MoE (Ours, 8 it)** | **75.15%** | **0.7351** | **7.5%** | **16/16** | **1.02x** |
+
+**Takeaway:** On real-world 10-class Fashion-MNIST image classification ($12{,}000$ train / $2{,}000$ test samples, $14 \times 14$ pooled features) under a strict hardware buffer limit (`Capacity Factor = 1.25`), Standard Softmax collapses to `7/16` active experts and drops `45.4%` of token assignments (`47.80%` accuracy). Kirchhoff-MoE keeps all `16/16` experts alive, cuts token dropping to `7.5%`, maintains near-ideal `1.02x` final load balance, and reaches **75.15%** test accuracy (+5.35% over Sinkhorn-MoE and +14.50% over Switch Aux-Loss).
+
 ---
 
 ## 4. Code Structure & Quick Start (For Reviewers & Debugging)
 
-The entire benchmark suite is self-contained in `main.go` using only the Go standard library (`math`, `math/rand`, `time`, `fmt`):
+The entire benchmark suite is self-contained in `main.go` using only the Go standard library (`math`, `math/rand`, `net/http`, `compress/gzip`, `encoding/binary`, `flag`, `time`, `fmt`):
 
 * `ComputeRouting()` (`ModeKirchhoff`, `ModeSinkhorn`, `ModeSoftmax`): Forward pass comparing multiplicative Kirchhoff conductance scaling against Sinkhorn-Knopp and Softmax.
-* `ForwardAndBackward()`: Full Top-2 MoE forward/backward pass enforcing hardware buffer capacity (`Capacity Factor = 1.25`), token-drop tracking, and implicit fixed-point backpropagation (`dLogit = dCost * (-sigmoid(-logits[t][e]))`).
-* `main()`: Deterministic seeded runs (`seed = 42, 777, 2026`) executing Experiments 1–4 sequentially.
+* `ForwardAndBackward()` & `StepBatchCE()`: Full Top-2 MoE forward/backward passes (MSE regression and Cross-Entropy classification) enforcing hardware buffer capacity (`Capacity Factor = 1.25`), token-drop tracking, and implicit fixed-point backpropagation (`dLogit = dCost * (-sigmoid(-logits[t][e]))`).
+* `main()` & `runFashionMNIST()`: Deterministic seeded runs (`seed = 42, 777, 2026`) executing Experiments 1–5 sequentially.
 
 ```bash
 git clone https://github.com/szolotarev82/kirchhoff-moe-routing.git
 cd kirchhoff-moe-routing
+
+# Run full suite (Experiments 1-5; automatically downloads and caches Fashion-MNIST into ./data)
 go run main.go
+
+# Offline / fast mode (runs Experiments 1-4 in ~5 ms without network access)
+go run main.go -fast
 ```
