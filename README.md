@@ -1,4 +1,4 @@
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25252738.svg)](https://doi.org/10.5281/zenodo.25252738)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25272110.svg)](https://doi.org/10.5281/zenodo.25272110)
 # Scale-Invariant, Topology-Aware Multiplicative Kirchhoff–Beckmann Routing for Mixture-of-Experts (MoE)
 
 A zero-dependency Go implementation and benchmark suite for **scale-invariant, topology-aware multiplicative Kirchhoff–Beckmann routing** in sparse **Mixture-of-Experts (MoE)** neural networks.
